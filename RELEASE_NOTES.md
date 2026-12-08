@@ -1,3 +1,11 @@
+## v0.7.1（2026-12-08）
+
+- 默认 SQL Server 只读连接串调整为 Windows 集成登录模板 `DRIVER={ODBC Driver 17 for SQL Server};SERVER=192.168.3.12;DATABASE=press;Trusted_Connection=yes;`，在“采集设置”中作为可直接编辑的默认内容预填（点击输入框不会清空），方便现场直接微调服务器地址或驱动名称。
+- 新增网页版 **“零件号映射”** 管理弹窗（点击顶部“零件号映射”按钮或首页“当前零件号”卡片均可打开），支持现场操作员直接在页面新增、编辑、删除压机 ID 与零件号/模具名称映射，并实时刷新首页零件号显示。
+- 新增映射 CSV 批量导入导出功能（`POST /api/part-mappings/import`、`GET /api/part-mappings/export`、`DELETE /api/part-mappings/{press_id}`）：支持 UTF-8 及 Windows Excel GBK 编码，兼容中英文表头（`压机ID,零件号,模具名称` / `press_id,part_number,mold_name`），提供一键下载 CSV 模板。
+
+---
+
 ## v0.7.0（2026-12-08）
 
 - 新增压机 SQL Server 只读同步模块（`app/plc_sync.py`）：通过 `pyodbc` 每 5 秒以 `WITH (NOLOCK)` 方式只读轮询 `dbo.ID` 与 `dbo.state`，连接超时 3 秒、查询超时 2 秒；SQL Server 断网或超时仅标记离线并记录告警，绝不中断蓝牙/网关温振采集。

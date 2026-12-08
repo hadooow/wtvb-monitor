@@ -14,6 +14,7 @@
     </div>
     <div class="top-actions">
       <div id="gatewayBadge" class="gateway-badge">网关连接中</div>
+      <button type="button" class="secondary" id="partMappingsButton">零件号映射</button>
       <button type="button" class="secondary" id="settingsButton">采集设置</button>
       <button type="button" class="secondary" id="downloadLogsButton">下载诊断日志</button>
       <button type="button" class="primary" id="addButton">添加设备</button>
@@ -29,7 +30,7 @@
       <div class="status-stat"><strong id="collectingCount">0</strong><span>正在采集</span></div>
       <div class="status-stat"><strong id="queuedCount">0</strong><span>排队等待</span></div>
       <div class="status-stat"><strong id="errorCount">0</strong><span>异常 / 重试</span></div>
-      <div class="status-stat accent">
+      <div class="status-stat accent clickable-stat" id="currentPartCard" title="点击管理压机 ID 与零件号映射">
         <strong id="currentPartNumber">—</strong>
         <span id="currentPressMeta">当前零件号</span>
       </div>
@@ -68,14 +69,55 @@
       <p class="hint">现场强干扰导致单个或多个传感器反复出现 GATT Unreachable 时，系统会自动关闭并重新打开 Windows 蓝牙适配器（免重启电脑），冷却 10 分钟内最多触发一次。</p>
       <hr class="settings-divider">
       <label>压机 PLC 零件号同步（SQL Server 只读）<select name="plc_enabled"><option value="false">未启用（默认）</option><option value="true">启用（每 5 秒 NOLOCK 轮询）</option></select></label>
-      <label>SQL Server 只读连接串<input name="plc_conn_str" type="text" placeholder="DRIVER={ODBC Driver 17 for SQL Server};SERVER=192.168.3.12;DATABASE=press;UID=readonly;PWD=***"></label>
+      <label>SQL Server 只读连接串（可直接编辑）<input name="plc_conn_str" type="text" spellcheck="false" value="DRIVER={ODBC Driver 17 for SQL Server};SERVER=192.168.3.12;DATABASE=press;Trusted_Connection=yes;"></label>
       <label>压机 ID 点位名（dbo.ID._NAME）<input name="plc_id_tag" type="text" placeholder="例如：PRESS_ID"></label>
       <label>压机状态点位名（dbo.state._NAME）<input name="plc_state_tag" type="text" placeholder="例如：PRESS_STATE"></label>
-      <p class="hint">仅使用 SELECT WITH (NOLOCK) 只读查询，连接/查询超时分别为 3 秒与 2 秒；SQL Server 断网不影响温振传感器采集。</p>
+      <p class="hint">默认采用 Windows 集成登录（Trusted_Connection=yes），可直接修改服务器地址或驱动名；仅使用 SELECT WITH (NOLOCK) 只读查询，SQL Server 断网不影响温振传感器采集。</p>
       <button type="button" class="secondary" id="reconnectGatewayButton">按已保存设置重新连接网关</button>
       <button type="button" class="secondary" id="resetBluetoothButton">软重启电脑蓝牙适配器（免重启电脑）</button>
       <div class="dialog-actions"><button type="button" data-close="settingsDialog" class="secondary">取消</button><button type="submit" class="primary">保存</button></div>
     </form>
+  </dialog>
+
+  <dialog id="partMappingsDialog" class="mappings-dialog">
+    <div class="mappings-shell">
+      <div class="dialog-title">
+        <h2>压机 ID 与零件号映射管理</h2>
+        <button type="button" data-close="partMappingsDialog" class="icon-button" aria-label="关闭">×</button>
+      </div>
+      <form id="partMappingForm" class="mapping-form">
+        <div class="mapping-inputs">
+          <label>压机 ID<input name="press_id" required placeholder="例如：101"></label>
+          <label>零件号<input name="part_number" required placeholder="例如：LJ-2026-001"></label>
+          <label>模具名称 / 备注（可选）<input name="mold_name" placeholder="例如：前盖模具A"></label>
+        </div>
+        <div class="mapping-toolbar">
+          <div class="mapping-actions">
+            <button type="submit" class="primary" id="saveMappingButton">保存映射</button>
+            <button type="button" class="secondary" id="resetMappingFormButton">清空</button>
+          </div>
+          <div class="mapping-csv-actions">
+            <input type="file" id="importMappingsInput" accept=".csv,text/csv" hidden>
+            <button type="button" class="secondary" id="importMappingsButton">导入 CSV</button>
+            <button type="button" class="secondary" id="exportMappingsButton">导出 CSV</button>
+            <button type="button" class="secondary" id="downloadMappingTemplateButton">下载模板</button>
+          </div>
+        </div>
+      </form>
+      <p class="hint">同一压机 ID 重复保存会自动覆盖更新；CSV 支持 UTF-8 及 Excel GBK 编码，列名支持 <code>press_id,part_number,mold_name</code> 或 <code>压机ID,零件号,模具名称</code>。</p>
+      <p id="mappingMessage" class="mapping-message" role="status"></p>
+      <div class="mapping-table-wrap">
+        <table class="history-table mapping-table">
+          <thead>
+            <tr><th>压机 ID</th><th>零件号</th><th>模具名称 / 备注</th><th>操作</th></tr>
+          </thead>
+          <tbody id="partMappingsTableBody"></tbody>
+        </table>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" data-close="partMappingsDialog" class="secondary">关闭</button>
+      </div>
+    </div>
   </dialog>
 
   <dialog id="addDialog">

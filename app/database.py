@@ -282,6 +282,17 @@ class Database:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def delete_part_mapping(self, press_id: str) -> bool:
+        key = str(press_id or "").strip()
+        if not key:
+            return False
+        with self._lock, self.connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM part_mapping WHERE press_id=?",
+                (key,),
+            )
+            return cursor.rowcount > 0
+
     def list_production_runs(self, limit: int = 100) -> list[dict[str, Any]]:
         with self._lock, self.connect() as connection:
             rows = connection.execute(

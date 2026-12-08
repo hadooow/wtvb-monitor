@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .config import project_root
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 _SENSITIVE_CONN_RE = re.compile(r"(?i)(pwd|password)\s*=\s*[^;]*")
 
 

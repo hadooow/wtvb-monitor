@@ -76,7 +76,20 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px s
 .status-stat span { color: var(--muted); font-size: 12px; }
 .status-stat.accent strong { color: var(--cyan); font-size: 34px; }
 #currentPartNumber { font-size: clamp(20px, 2vw, 30px); word-break: break-word; line-height: 1.2; }
+.clickable-stat { cursor: pointer; transition: background-color .18s ease; }
+.clickable-stat:hover { background: rgba(49, 223, 196, .08); }
 .settings-divider { width: 100%; border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
+.mappings-dialog { width: min(760px, calc(100% - 30px)); }
+.mappings-shell { display: grid; gap: 14px; }
+.mapping-inputs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.mapping-toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+.mapping-actions, .mapping-csv-actions, .mapping-row-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.mapping-message { min-height: 18px; color: var(--cyan); font-size: 12px; }
+.mapping-message.error { color: var(--red); }
+.mapping-table-wrap { max-height: 320px; overflow: auto; border: 1px solid var(--line); border-radius: 11px; }
+.mapping-table td:last-child, .mapping-table th:last-child { width: 130px; }
+.mapping-row-actions button { padding: 5px 10px; font-size: 12px; }
+.mapping-empty { text-align: center !important; color: var(--muted); padding: 24px 12px !important; }
 
 .devices-section { margin: 28px 0 60px; }
 .section-title { display: flex; align-items: center; justify-content: space-between; gap: 18px; }
@@ -207,7 +220,7 @@ select:focus, input:focus { border-color: var(--cyan); box-shadow: 0 0 0 3px rgb
   .status-overview { grid-template-columns: repeat(2, 1fr); }
   .overview-heading { grid-column: 1 / -1; }
   .status-stat.accent { grid-column: 1 / -1; }
-  .threshold-grid { grid-template-columns: 1fr; }
+  .threshold-grid, .mapping-inputs { grid-template-columns: 1fr; }
   .detail-values { grid-template-columns: repeat(2, 1fr); }
   .diagnostic-panel { grid-template-columns: 1fr; }
   .range-toolbar { align-items: flex-start; flex-direction: column; }

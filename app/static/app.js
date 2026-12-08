@@ -26,6 +26,7 @@ const statusNames = {
   disabled: "已停用",
 };
 const axisColors = { x: "#ff4545", y: "#35d05b", z: "#4385ff" };
+const DEFAULT_PLC_CONN_STR = "DRIVER={ODBC Driver 17 for SQL Server};SERVER=192.168.3.12;DATABASE=press;Trusted_Connection=yes;";
 const chartStates = new WeakMap();
 const deviceNameOrder = new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" });
 const $ = selector => document.querySelector(selector);
@@ -747,7 +748,7 @@ $("#settingsButton").addEventListener("click", async () => {
   form.serial_connection_profile.value = values.serial_connection_profile ?? -1;
   form.ble_auto_reset_enabled.value = String(values.ble_auto_reset_enabled ?? true);
   form.plc_enabled.value = String(values.plc_enabled ?? false);
-  form.plc_conn_str.value = values.plc_conn_str ?? "";
+  form.plc_conn_str.value = (values.plc_conn_str && String(values.plc_conn_str).trim()) ? values.plc_conn_str : DEFAULT_PLC_CONN_STR;
   form.plc_id_tag.value = values.plc_id_tag ?? "";
   form.plc_state_tag.value = values.plc_state_tag ?? "";
   $("#settingsDialog").showModal();
@@ -936,4 +937,157 @@ $("#resetBluetoothButton").addEventListener("click", async event => {
     button.textContent = previous;
     button.disabled = false;
   }
+});
+
+let currentMappings = [];
+
+function setMappingMessage(text, isError = false) {
+  const el = $("#mappingMessage");
+  if (!el) return;
+  el.textContent = text || "";
+  el.classList.toggle("error", Boolean(isError));
+}
+
+function renderPartMappings(items) {
+  currentMappings = items || [];
+  const tbody = $("#partMappingsTableBody");
+  if (!tbody) return;
+  if (!currentMappings.length) {
+    tbody.innerHTML = '<tr><td colspan="4" class="mapping-empty">暂无映射记录，可在上方手动添加或导入 CSV 文件。</td></tr>';
+    return;
+  }
+  tbody.innerHTML = currentMappings.map((item, idx) => `
+    <tr>
+      <td>${escapeHtml(item.press_id)}</td>
+      <td><strong>${escapeHtml(item.part_number)}</strong></td>
+      <td>${escapeHtml(item.mold_name || "—")}</td>
+      <td>
+        <div class="mapping-row-actions">
+          <button type="button" class="secondary" data-edit-mapping="${idx}">编辑</button>
+          <button type="button" class="danger" data-delete-mapping="${idx}">删除</button>
+        </div>
+      </td>
+    </tr>
+  `).join("");
+}
+
+async function loadPartMappings() {
+  const data = await api("/api/part-mappings");
+  renderPartMappings(data.items || []);
+}
+
+async function openPartMappings() {
+  setMappingMessage("");
+  $("#partMappingForm").reset();
+  $("#partMappingsDialog").showModal();
+  try {
+    await loadPartMappings();
+  } catch (error) {
+    setMappingMessage(`加载映射失败：${error.message}`, true);
+  }
+}
+
+$("#partMappingsButton").addEventListener("click", openPartMappings);
+$("#currentPartCard")?.addEventListener("click", openPartMappings);
+$("#resetMappingFormButton").addEventListener("click", () => {
+  $("#partMappingForm").reset();
+  setMappingMessage("");
+  $("#partMappingForm").press_id.focus();
+});
+
+$("#partMappingForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const press_id = form.press_id.value.trim();
+  const part_number = form.part_number.value.trim();
+  const mold_name = form.mold_name.value.trim();
+  if (!press_id || !part_number) {
+    setMappingMessage("请填写压机 ID 和零件号", true);
+    return;
+  }
+  const btn = $("#saveMappingButton");
+  btn.disabled = true;
+  try {
+    const res = await api("/api/part-mappings", {
+      method: "POST",
+      body: JSON.stringify({ press_id, part_number, mold_name }),
+    });
+    renderPartMappings(res.items || []);
+    form.reset();
+    setMappingMessage(`已保存映射：ID ${press_id} → ${part_number}`);
+    await loadDashboard();
+  } catch (error) {
+    setMappingMessage(`保存失败：${error.message}`, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("#partMappingsTableBody").addEventListener("click", async event => {
+  const editBtn = event.target.closest("[data-edit-mapping]");
+  if (editBtn) {
+    const item = currentMappings[Number(editBtn.dataset.editMapping)];
+    if (!item) return;
+    const form = $("#partMappingForm");
+    form.press_id.value = item.press_id;
+    form.part_number.value = item.part_number;
+    form.mold_name.value = item.mold_name || "";
+    setMappingMessage(`正在编辑压机 ID ${item.press_id}，修改后点击“保存映射”覆盖更新`);
+    form.part_number.focus();
+    return;
+  }
+  const deleteBtn = event.target.closest("[data-delete-mapping]");
+  if (deleteBtn) {
+    const item = currentMappings[Number(deleteBtn.dataset.deleteMapping)];
+    if (!item) return;
+    if (!confirm(`确定删除压机 ID「${item.press_id}」（零件号：${item.part_number}）的映射吗？`)) return;
+    deleteBtn.disabled = true;
+    try {
+      const res = await api(`/api/part-mappings/${encodeURIComponent(item.press_id)}`, { method: "DELETE" });
+      renderPartMappings(res.items || []);
+      setMappingMessage(`已删除压机 ID ${item.press_id} 的映射`);
+      await loadDashboard();
+    } catch (error) {
+      setMappingMessage(`删除失败：${error.message}`, true);
+      deleteBtn.disabled = false;
+    }
+  }
+});
+
+$("#importMappingsButton").addEventListener("click", () => {
+  $("#importMappingsInput").click();
+});
+
+$("#importMappingsInput").addEventListener("change", async event => {
+  const input = event.currentTarget;
+  const file = input.files?.[0];
+  if (!file) return;
+  const btn = $("#importMappingsButton");
+  btn.disabled = true;
+  try {
+    const response = await fetch("/api/part-mappings/import", {
+      method: "POST",
+      headers: { "Content-Type": "text/csv; charset=utf-8" },
+      body: file,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || "导入失败");
+    renderPartMappings(data.items || []);
+    const skippedNote = data.skipped ? `（跳过 ${data.skipped} 条不完整行）` : "";
+    setMappingMessage(`已从 ${file.name} 导入 ${data.imported} 条映射${skippedNote}`);
+    await loadDashboard();
+  } catch (error) {
+    setMappingMessage(`导入失败：${error.message}`, true);
+  } finally {
+    input.value = "";
+    btn.disabled = false;
+  }
+});
+
+$("#exportMappingsButton").addEventListener("click", () => {
+  window.location.href = "/api/part-mappings/export";
+});
+
+$("#downloadMappingTemplateButton").addEventListener("click", () => {
+  window.location.href = "/api/part-mappings/export?template=1";
 });

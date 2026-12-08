@@ -382,3 +382,65 @@ def test_aggregate_samples_single_and_nullable_values():
     assert out.temperature == 25.5
     assert out.displacement_x == 12.0
     assert out.battery is None
+
+
+def test_default_plc_conn_str_and_part_mapping_crud_csv_import_export(tmp_path, monkeypatch):
+    from app.config import DEFAULT_PLC_CONN_STR
+
+    assert (
+        DEFAULT_PLC_CONN_STR
+        == "DRIVER={ODBC Driver 17 for SQL Server};SERVER=192.168.3.12;DATABASE=press;Trusted_Connection=yes;"
+    )
+    # Older settings.json with empty plc_conn_str falls back to editable default.
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(json.dumps({"plc_conn_str": ""}), encoding="utf-8")
+    loaded = Settings.load(settings_path)
+    assert loaded.plc_conn_str == DEFAULT_PLC_CONN_STR
+
+    db = Database(tmp_path / "monitor.db")
+    settings = Settings()
+
+    async def publish(_):
+        pass
+
+    plc = PlcSyncService(db, settings)
+    plc.press_id = "201"
+    plc.part_number = "ID:201"
+    plc.plc_online = True
+    scheduler = Scheduler(db, settings, publish, plc_sync=plc)
+    scheduler._sync_devices()
+    monkeypatch.setattr(main, "database", db)
+    monkeypatch.setattr(main, "settings", settings)
+    monkeypatch.setattr(main, "plc_sync", plc)
+    monkeypatch.setattr(main, "scheduler", scheduler)
+
+    client = TestClient(main.app)
+
+    # Import GBK CSV with Chinese headers (typical Windows Excel export).
+    gbk_csv = "压机ID,零件号,模具名称\r\n201,LJ-201,前盖模\r\n202,LJ-202,后盖模\r\n,无效行,\r\n".encode("gb18030")
+    imp = client.post("/api/part-mappings/import", content=gbk_csv, headers={"Content-Type": "text/csv"})
+    assert imp.status_code == 200
+    body = imp.json()
+    assert body["imported"] == 2
+    assert body["skipped"] == 1
+    assert plc.part_number == "LJ-201"
+
+    # Export CSV contains UTF-8 BOM and imported items.
+    exp = client.get("/api/part-mappings/export")
+    assert exp.status_code == 200
+    exp_text = exp.content.decode("utf-8-sig")
+    assert "press_id,part_number,mold_name" in exp_text
+    assert "201,LJ-201,前盖模" in exp_text
+
+    # Template export provides sample rows.
+    tpl = client.get("/api/part-mappings/export?template=1")
+    assert tpl.status_code == 200
+    assert "LJ-2026-001" in tpl.content.decode("utf-8-sig")
+
+    # Delete active press_id mapping falls back immediately to ID:201.
+    del_resp = client.delete("/api/part-mappings/201")
+    assert del_resp.status_code == 200
+    assert len(del_resp.json()["items"]) == 1
+    assert plc.part_number == "ID:201"
+    assert client.delete("/api/part-mappings/nonexistent").status_code == 404
+

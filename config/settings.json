@@ -15,7 +15,7 @@
   "sensor_frame_bytes": 32,
   "serial_connection_profile": -1,
   "plc_enabled": false,
-  "plc_conn_str": "",
+  "plc_conn_str": "DRIVER={ODBC Driver 17 for SQL Server};SERVER=192.168.3.12;DATABASE=press;Trusted_Connection=yes;",
   "plc_id_tag": "",
   "plc_state_tag": "",
   "ble_auto_reset_enabled": true,

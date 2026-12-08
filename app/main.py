@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -159,9 +159,97 @@ async def reset_bluetooth_gateway():
     return {"ok": True, "reset": result, "gateway": scheduler.snapshot()["gateway"]}
 
 
+_CSV_ID_HEADERS = {"press_id", "id", "压机id", "压机编号", "模具id", "编号"}
+_CSV_PART_HEADERS = {"part_number", "part", "part_no", "零件号", "件号", "产品编号"}
+_CSV_MOLD_HEADERS = {"mold_name", "mold", "name", "remark", "模具名称", "模具名", "备注"}
+
+
+def _parse_part_mappings_csv(raw: bytes) -> tuple[list[dict[str, str]], int]:
+    if not raw or not raw.strip():
+        raise ValueError("CSV 文件为空")
+    text: str | None = None
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            text = raw.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        raise ValueError("无法识别 CSV 编码，请保存为 UTF-8 或 GBK 格式")
+
+    rows = [row for row in csv.reader(io.StringIO(text)) if any(cell.strip() for cell in row)]
+    if not rows:
+        raise ValueError("CSV 中未找到有效数据行")
+
+    id_idx, part_idx, mold_idx = 0, 1, 2
+    first_norm = [cell.strip().lower().replace(" ", "") for cell in rows[0]]
+    has_header = any(cell in _CSV_ID_HEADERS for cell in first_norm) or any(
+        cell in _CSV_PART_HEADERS for cell in first_norm
+    )
+    if has_header:
+        id_match = next((i for i, cell in enumerate(first_norm) if cell in _CSV_ID_HEADERS), None)
+        part_match = next((i for i, cell in enumerate(first_norm) if cell in _CSV_PART_HEADERS), None)
+        mold_match = next((i for i, cell in enumerate(first_norm) if cell in _CSV_MOLD_HEADERS), None)
+        if id_match is None or part_match is None:
+            raise ValueError("CSV 表头需包含 压机ID（press_id）与 零件号（part_number）列")
+        id_idx, part_idx, mold_idx = id_match, part_match, mold_match
+        data_rows = rows[1:]
+    else:
+        data_rows = rows
+
+    parsed: list[dict[str, str]] = []
+    skipped = 0
+    for row in data_rows:
+        press_id = row[id_idx].strip() if id_idx < len(row) else ""
+        part_number = row[part_idx].strip() if part_idx < len(row) else ""
+        mold_name = row[mold_idx].strip() if (mold_idx is not None and mold_idx < len(row)) else ""
+        if not press_id or not part_number:
+            skipped += 1
+            continue
+        parsed.append({"press_id": press_id, "part_number": part_number, "mold_name": mold_name})
+    if not parsed:
+        raise ValueError("未解析到有效映射，请确认每行至少包含压机 ID 与零件号")
+    return parsed, skipped
+
+
 @app.get("/api/part-mappings")
 def list_part_mappings():
     return {"items": database.list_part_mappings()}
+
+
+@app.get("/api/part-mappings/export")
+def export_part_mappings(template: bool = False):
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(["press_id", "part_number", "mold_name"])
+    if template:
+        writer.writerow(["101", "LJ-2026-001", "前盖模具A"])
+        writer.writerow(["102", "LJ-2026-002", "后盖模具B"])
+        filename = "WTVB-part-mappings-template.csv"
+    else:
+        for item in database.list_part_mappings():
+            writer.writerow([item["press_id"], item["part_number"], item.get("mold_name", "")])
+        filename = "WTVB-part-mappings.csv"
+    return Response(
+        ("\ufeff" + output.getvalue()).encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/part-mappings/import")
+async def import_part_mappings(request: Request):
+    raw = await request.body()
+    if len(raw) > 2 * 1024 * 1024:
+        raise HTTPException(400, "CSV 文件过大（上限 2 MB）")
+    try:
+        parsed, skipped = _parse_part_mappings_csv(raw)
+        items = database.upsert_part_mappings(parsed)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if scheduler.plc_sync.refresh_mapping():
+        await hub.publish({"type": "snapshot", "snapshot": scheduler.snapshot()})
+    return {"ok": True, "imported": len(parsed), "skipped": skipped, "items": items}
 
 
 @app.post("/api/part-mappings")
@@ -179,6 +267,15 @@ async def upsert_part_mappings(payload: PartMappingPayload):
     if scheduler.plc_sync.refresh_mapping():
         await hub.publish({"type": "snapshot", "snapshot": scheduler.snapshot()})
     return {"ok": True, "items": items}
+
+
+@app.delete("/api/part-mappings/{press_id:path}")
+async def delete_part_mapping(press_id: str):
+    if not database.delete_part_mapping(press_id):
+        raise HTTPException(404, "未找到该压机 ID 的映射")
+    if scheduler.plc_sync.refresh_mapping():
+        await hub.publish({"type": "snapshot", "snapshot": scheduler.snapshot()})
+    return {"ok": True, "items": database.list_part_mappings()}
 
 
 @app.get("/api/serial/ports")

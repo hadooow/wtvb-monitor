@@ -20,6 +20,12 @@ def static_root() -> Path:
     return Path(__file__).resolve().parent / "static"
 
 
+DEFAULT_PLC_CONN_STR = (
+    "DRIVER={ODBC Driver 17 for SQL Server};"
+    "SERVER=192.168.3.12;DATABASE=press;Trusted_Connection=yes;"
+)
+
+
 @dataclass(slots=True)
 class Settings:
     gateway_driver: str = "simulator"
@@ -38,7 +44,7 @@ class Settings:
     host: str = "0.0.0.0"
     port: int = 8000
     plc_enabled: bool = False
-    plc_conn_str: str = ""
+    plc_conn_str: str = DEFAULT_PLC_CONN_STR
     plc_id_tag: str = ""
     plc_state_tag: str = ""
     ble_auto_reset_enabled: bool = True
@@ -55,7 +61,10 @@ class Settings:
             return settings
         data = json.loads(path.read_text(encoding="utf-8"))
         allowed = cls.__dataclass_fields__.keys()
-        return cls(**{key: value for key, value in data.items() if key in allowed})
+        filtered = {key: value for key, value in data.items() if key in allowed}
+        if not str(filtered.get("plc_conn_str") or "").strip():
+            filtered["plc_conn_str"] = DEFAULT_PLC_CONN_STR
+        return cls(**filtered)
 
     def update(self, values: dict[str, Any]) -> None:
         for key, value in values.items():
