@@ -86,6 +86,9 @@ function render() {
   const warning = $("#gatewayWarning");
   const warnings = [];
   if (gateway.ble_scan_error) warnings.push(`电脑蓝牙扫描失败：${gateway.ble_scan_error}。请开启蓝牙并使用支持 BLE 的适配器`);
+  if (gateway.ble_resetting) warnings.push("正在软重启 Windows 蓝牙适配器以恢复受干扰连接，请稍候");
+  else if (gateway.ble_radio_reset_error) warnings.push(`蓝牙适配器软重启提示：${gateway.ble_radio_reset_error}`);
+  else if (gateway.ble_radio_resets && gateway.ble_radio_reset_reason) warnings.push(`已执行 ${gateway.ble_radio_resets} 次蓝牙适配器自愈软重启（${gateway.ble_radio_reset_reason}）`);
   if (gateway.adaptive_warning) warnings.push(gateway.adaptive_warning);
   if (gateway.data_recovery_seconds > 0) warnings.push(`连接操作刚结束，正在观察数据恢复（约 ${Math.ceil(gateway.data_recovery_seconds)} 秒）`);
   if (gateway.io_failed) warnings.push(`串口自动重连等待约 ${Math.ceil(gateway.automatic_reconnect_seconds || 0)} 秒`);
@@ -100,6 +103,15 @@ function render() {
   $("#collectingCount").textContent = devices.filter(device => device.runtime.collecting).length;
   $("#queuedCount").textContent = devices.filter(device => ["queued", "connecting", "disconnecting"].includes(device.runtime.status)).length;
   $("#errorCount").textContent = devices.filter(device => device.runtime.status === "retrying").length;
+  const prod = state.dashboard.production || {};
+  if ($("#currentPartNumber")) {
+    $("#currentPartNumber").textContent = prod.part_number || "—";
+    $("#currentPressMeta").textContent = !prod.enabled
+      ? "当前零件号（未启用PLC同步）"
+      : prod.plc_online
+      ? `当前零件号 · ID ${prod.press_id} · ${prod.press_state || "在线"}`
+      : "当前零件号（PLC未连接）";
+  }
   renderCards(devices);
   if ($("#monitorDialog").open) renderMonitor();
 }
@@ -687,6 +699,7 @@ function connectSocket() {
       state.focusMac = message.snapshot.focus_mac;
       if (state.dashboard) {
         state.dashboard.gateway = message.snapshot.gateway;
+        state.dashboard.production = message.snapshot.production;
         state.dashboard.queue_order = message.snapshot.queue_order || [];
         for (const device of state.dashboard.devices) {
           if (message.snapshot.devices[device.mac]) device.runtime = message.snapshot.devices[device.mac];
@@ -732,6 +745,11 @@ $("#settingsButton").addEventListener("click", async () => {
   form.web_refresh_hz.value = values.web_refresh_hz;
   form.sensor_frame_bytes.value = values.sensor_frame_bytes ?? 32;
   form.serial_connection_profile.value = values.serial_connection_profile ?? -1;
+  form.ble_auto_reset_enabled.value = String(values.ble_auto_reset_enabled ?? true);
+  form.plc_enabled.value = String(values.plc_enabled ?? false);
+  form.plc_conn_str.value = values.plc_conn_str ?? "";
+  form.plc_id_tag.value = values.plc_id_tag ?? "";
+  form.plc_state_tag.value = values.plc_state_tag ?? "";
   $("#settingsDialog").showModal();
 });
 
@@ -751,6 +769,11 @@ $("#settingsForm").addEventListener("submit", async event => {
       web_refresh_hz: Number(form.get("web_refresh_hz")),
       sensor_frame_bytes: Number(form.get("sensor_frame_bytes")),
       serial_connection_profile: Number(form.get("serial_connection_profile")),
+      ble_auto_reset_enabled: form.get("ble_auto_reset_enabled") === "true",
+      plc_enabled: form.get("plc_enabled") === "true",
+      plc_conn_str: String(form.get("plc_conn_str") || "").trim(),
+      plc_id_tag: String(form.get("plc_id_tag") || "").trim(),
+      plc_state_tag: String(form.get("plc_state_tag") || "").trim(),
     }) });
     $("#settingsDialog").close();
     await loadDashboard();
@@ -897,4 +920,20 @@ $("#reconnectGatewayButton").addEventListener("click", async event => {
     $("#settingsDialog").close();
   } catch (error) { alert(error.message); }
   finally { $("#reconnectGatewayButton").disabled = false; }
+});
+$("#resetBluetoothButton").addEventListener("click", async event => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  const previous = button.textContent;
+  button.textContent = "正在软重启蓝牙适配器（约 6-10 秒）…";
+  try {
+    const result = await api("/api/gateway/reset-bluetooth", { method: "POST" });
+    await loadDashboard();
+    $("#settingsDialog").close();
+    if (result?.reset?.detail && !result.reset.succeeded) alert(result.reset.detail);
+  } catch (error) { alert(error.message); }
+  finally {
+    button.textContent = previous;
+    button.disabled = false;
+  }
 });

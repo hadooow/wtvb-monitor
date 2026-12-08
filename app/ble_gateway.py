@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
+import subprocess
+import sys
 import time
 from collections import deque
 from queue import Empty, Queue
@@ -18,6 +21,103 @@ NOTIFY_UUID = '0000ffe4-0000-1000-8000-00805f9a34fb'
 TARGETED_UNCACHED = 'targeted_uncached'
 FULL_UNCACHED = 'full_uncached'
 TARGETED_CACHED = 'targeted_cached'
+
+_PS_RESET_BT_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+function Await($WinRtTask, $ResultType) {
+  $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+  $netTask = $asTask.Invoke($null, @($WinRtTask))
+  $netTask.Wait(-1) | Out-Null
+  $netTask.Result
+}
+[Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
+[Windows.Devices.Radios.RadioAccessStatus,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
+[Windows.Devices.Radios.RadioKind,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
+[Windows.Devices.Radios.RadioState,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
+$access = Await ([Windows.Devices.Radios.Radio]::RequestAccessAsync()) ([Windows.Devices.Radios.RadioAccessStatus])
+if ($access -ne [Windows.Devices.Radios.RadioAccessStatus]::Allowed) {
+  throw "Radio access status: $access"
+}
+$radios = Await ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]])
+$bt = @($radios | Where-Object { $_.Kind -eq [Windows.Devices.Radios.RadioKind]::Bluetooth })
+if ($bt.Count -eq 0) {
+  throw 'No Bluetooth radio found'
+}
+foreach ($r in $bt) {
+  Await ($r.SetStateAsync([Windows.Devices.Radios.RadioState]::Off)) ([Windows.Devices.Radios.RadioAccessStatus]) | Out-Null
+}
+Start-Sleep -Seconds __OFF_SECONDS__
+foreach ($r in $bt) {
+  Await ($r.SetStateAsync([Windows.Devices.Radios.RadioState]::On)) ([Windows.Devices.Radios.RadioAccessStatus]) | Out-Null
+}
+Start-Sleep -Seconds __SETTLE_SECONDS__
+Write-Output "OK:$($bt.Count)"
+"""
+
+
+async def reset_windows_bluetooth_radio(
+    off_seconds: float = 3.0, settle_seconds: float = 3.0
+) -> tuple[bool, str]:
+    """Soft-cycle Windows Bluetooth radio (OFF -> ON) via WinRT Radio API.
+
+    Clears wedged WinRT/HCI BLE controller states without rebooting Windows.
+    """
+    if sys.platform != 'win32':
+        return False, '当前系统非 Windows，已跳过蓝牙适配器硬件开关并完成软件会话重建'
+    try:
+        from winrt.windows.devices.radios import Radio, RadioAccessStatus, RadioKind, RadioState  # type: ignore
+
+        access = await asyncio.wait_for(Radio.request_access_async(), 10)
+        if access != RadioAccessStatus.ALLOWED:
+            return False, f'WinRT 蓝牙控制权限受限: {access}'
+        radios = await asyncio.wait_for(Radio.get_radios_async(), 10)
+        bt_radios = [radio for radio in radios if radio.kind == RadioKind.BLUETOOTH]
+        if not bt_radios:
+            return False, '未检测到可控制的 Windows 蓝牙适配器'
+        for radio in bt_radios:
+            await asyncio.wait_for(radio.set_state_async(RadioState.OFF), 10)
+        await asyncio.sleep(off_seconds)
+        for radio in bt_radios:
+            await asyncio.wait_for(radio.set_state_async(RadioState.ON), 10)
+        await asyncio.sleep(settle_seconds)
+        return True, f'WinRT 蓝牙适配器软重启成功（{len(bt_radios)} 个适配器）'
+    except ImportError:
+        pass
+    except Exception as exc:
+        logger.warning('Direct WinRT radio reset failed, falling back to PowerShell: %s', exc)
+
+    script = (
+        _PS_RESET_BT_SCRIPT
+        .replace('__OFF_SECONDS__', str(max(1, int(round(off_seconds)))))
+        .replace('__SETTLE_SECONDS__', str(max(1, int(round(settle_seconds)))))
+    )
+    creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+
+    def _run_ps() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+            capture_output=True,
+            text=True,
+            timeout=max(25, int(off_seconds + settle_seconds + 20)),
+            creationflags=creationflags,
+        )
+
+    try:
+        result = await asyncio.wait_for(
+            asyncio.to_thread(_run_ps),
+            timeout=max(30.0, off_seconds + settle_seconds + 25.0),
+        )
+        stdout = (result.stdout or '').strip()
+        stderr = (result.stderr or '').strip()
+        if result.returncode == 0 and 'OK:' in stdout:
+            return True, f'Windows 蓝牙适配器软重启成功（{stdout}）'
+        return False, f'Windows 蓝牙软重启失败: {stderr or stdout or f"exit={result.returncode}"}'
+    except Exception as exc:
+        return False, f'Windows 蓝牙软重启异常: {exc}'
 
 
 class BleGateway:
@@ -55,6 +155,18 @@ class BleGateway:
         self._service_profiles = {}
         self._subscribed = set()
         self._cleanup_retry = {}
+        self._consecutive_unreachable = {}
+        self._consecutive_scan_errors = 0
+        self._scan_interval = 10.0
+        self._scan_saw_unconnected = False
+
+    @property
+    def consecutive_unreachable(self):
+        return dict(self._consecutive_unreachable)
+
+    @property
+    def consecutive_scan_errors(self):
+        return self._consecutive_scan_errors
 
     @property
     def name(self):
@@ -178,6 +290,8 @@ class BleGateway:
             return
         now = time.monotonic()
         old = self._last_ad_event.get(mac)
+        if mac not in self._clients:
+            self._scan_saw_unconnected = True
         self._devices[mac] = device
         self._seen[mac] = now
         if len(self._devices) > 256:
@@ -191,8 +305,9 @@ class BleGateway:
                                          message=advertisement.local_name or device.name))
 
     def discovered(self, mac):
+        max_age = 15 if self._consecutive_unreachable.get(mac, 0) >= 2 else 60
         return (mac not in self._cleanup_retry
-                and mac in self._devices and time.monotonic() - self._seen[mac] <= 60
+                and mac in self._devices and time.monotonic() - self._seen[mac] <= max_age
                 and self._seen[mac] >= self._rediscover_after.get(mac, float('-inf')))
 
     def _require_rediscovery(self, mac, settle=5.0):
@@ -202,6 +317,7 @@ class BleGateway:
         self._seen.pop(mac, None)
         self._last_ad_event.pop(mac, None)
         self._rediscover_after[mac] = time.monotonic() + settle
+        self._scan_interval = 10.0
         if len(self._rediscover_after) > 256:
             self._rediscover_after.pop(next(iter(self._rediscover_after)))
 
@@ -215,23 +331,34 @@ class BleGateway:
         # whose remote link is already lost. Do not only discard the Python map.
         await asyncio.wait_for(client.disconnect(), 10)
         self._subscribed.discard(client)
+        # Force prompt CPython release of WinRT COM wrappers so Windows
+        # drops the underlying HCI link cleanly instead of leaving zombies.
+        gc.collect()
 
     def scan(self):
-        if self._started and not self.busy and time.monotonic() - self._last_scan >= 10:
+        interval = 10.0 if not self._clients else self._scan_interval
+        if self._started and not self.busy and time.monotonic() - self._last_scan >= interval:
             self._last_scan = time.monotonic()
             self._launch(self._scan())
 
     async def _scan(self):
         scanner = None
+        self._scan_saw_unconnected = False
         try:
             scanner = self._scanner_factory(detection_callback=self._detection)
             self._scanner = scanner
             await asyncio.wait_for(scanner.start(), 10)
             self.last_scan_error = None
+            self._consecutive_scan_errors = 0
             self.scanning = True
             await asyncio.sleep(5)
+            if self._clients and not self._scan_saw_unconnected:
+                self._scan_interval = min(self._scan_interval * 1.5, 30.0)
+            else:
+                self._scan_interval = 10.0
         except Exception as exc:
             self.last_scan_error = str(exc)
+            self._consecutive_scan_errors += 1
             self._record('scan_failed', str(exc))
             if self._started:
                 self.events.put(GatewayEvent('warning', message=f'BLE_SCAN_FAILED: {exc}; 请检查电脑蓝牙是否开启'))
@@ -313,6 +440,7 @@ class BleGateway:
                 raise RuntimeError('BLE_LINK_LOST during notification subscription')
             if profile == TARGETED_CACHED:
                 self._service_profiles[mac] = FULL_UNCACHED
+            self._consecutive_unreachable.pop(mac, None)
             ready = True
             self.events.put(GatewayEvent('connected', mac, handle=handle,
                                          mtu=client.mtu_size, service_count=len(services)))
@@ -325,6 +453,8 @@ class BleGateway:
             # Retry on a new session and keep recovery local to this sensor.
             unreachable = (stage == 'connect_and_services' and isinstance(exc, BleakError)
                            and detail == 'Could not get GATT services: Unreachable')
+            if unreachable:
+                self._consecutive_unreachable[mac] = self._consecutive_unreachable.get(mac, 0) + 1
             next_profile = profile
             if profile == TARGETED_CACHED or detail.startswith('BLE_SERVICE_MISMATCH:'):
                 next_profile = FULL_UNCACHED
@@ -417,6 +547,9 @@ class BleGateway:
                 'full_service_discovery': sorted(mac for mac, profile in self._service_profiles.items()
                                                  if profile == FULL_UNCACHED),
                 'service_profiles': dict(self._service_profiles),
+                'consecutive_unreachable': dict(self._consecutive_unreachable),
+                'consecutive_scan_errors': self._consecutive_scan_errors,
+                'scan_interval_seconds': round(self._scan_interval, 1),
                 'rediscovery_wait_seconds': {m: round(max(0, due-time.monotonic()), 1)
                                             for m, due in self._rediscover_after.items()},
                 'ble_scan_error': self.last_scan_error,

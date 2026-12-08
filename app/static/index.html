@@ -29,6 +29,10 @@
       <div class="status-stat"><strong id="collectingCount">0</strong><span>正在采集</span></div>
       <div class="status-stat"><strong id="queuedCount">0</strong><span>排队等待</span></div>
       <div class="status-stat"><strong id="errorCount">0</strong><span>异常 / 重试</span></div>
+      <div class="status-stat accent">
+        <strong id="currentPartNumber">—</strong>
+        <span id="currentPressMeta">当前零件号</span>
+      </div>
     </section>
 
     <section class="devices-section">
@@ -60,7 +64,16 @@
       <p class="hint">只有确认传感器回传 28 字节时才切换格式，保存后重新连接网关。</p>
       <p class="hint">切换网关模式会立即重新连接。使用真实网关前，请关闭厂商上位机，避免两个程序同时占用串口。</p>
       <p class="hint">真实 EW-DTU02 + 115200 RS485 默认最多同时连接 3 台；电脑蓝牙使用目标连接数量。多余设备按采集时长轮换，尚未扫描到的设备会继续等待。</p>
+      <label>蓝牙抗干扰自愈<select name="ble_auto_reset_enabled"><option value="true">开启（连续不可达时自动软重启 Windows 蓝牙）</option><option value="false">关闭（仅按退避重试）</option></select></label>
+      <p class="hint">现场强干扰导致单个或多个传感器反复出现 GATT Unreachable 时，系统会自动关闭并重新打开 Windows 蓝牙适配器（免重启电脑），冷却 10 分钟内最多触发一次。</p>
+      <hr class="settings-divider">
+      <label>压机 PLC 零件号同步（SQL Server 只读）<select name="plc_enabled"><option value="false">未启用（默认）</option><option value="true">启用（每 5 秒 NOLOCK 轮询）</option></select></label>
+      <label>SQL Server 只读连接串<input name="plc_conn_str" type="text" placeholder="DRIVER={ODBC Driver 17 for SQL Server};SERVER=192.168.3.12;DATABASE=press;UID=readonly;PWD=***"></label>
+      <label>压机 ID 点位名（dbo.ID._NAME）<input name="plc_id_tag" type="text" placeholder="例如：PRESS_ID"></label>
+      <label>压机状态点位名（dbo.state._NAME）<input name="plc_state_tag" type="text" placeholder="例如：PRESS_STATE"></label>
+      <p class="hint">仅使用 SELECT WITH (NOLOCK) 只读查询，连接/查询超时分别为 3 秒与 2 秒；SQL Server 断网不影响温振传感器采集。</p>
       <button type="button" class="secondary" id="reconnectGatewayButton">按已保存设置重新连接网关</button>
+      <button type="button" class="secondary" id="resetBluetoothButton">软重启电脑蓝牙适配器（免重启电脑）</button>
       <div class="dialog-actions"><button type="button" data-close="settingsDialog" class="secondary">取消</button><button type="submit" class="primary">保存</button></div>
     </form>
   </dialog>

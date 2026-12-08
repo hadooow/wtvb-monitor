@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import platform
+import re
 import sys
 import zipfile
 from logging.handlers import RotatingFileHandler
@@ -11,7 +12,16 @@ from pathlib import Path
 
 from .config import project_root
 
-VERSION = "0.6.19"
+VERSION = "0.7.0"
+_SENSITIVE_CONN_RE = re.compile(r"(?i)(pwd|password)\s*=\s*[^;]*")
+
+
+def _sanitize_settings(settings: dict) -> dict:
+    clean = dict(settings)
+    conn = clean.get("plc_conn_str")
+    if isinstance(conn, str) and conn:
+        clean["plc_conn_str"] = _SENSITIVE_CONN_RE.sub(r"\1=***", conn)
+    return clean
 
 
 def configure_logging(directory: Path | None = None) -> Path:
@@ -35,7 +45,7 @@ def diagnostic_archive(snapshot: dict, settings: dict, directory: Path | None = 
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("diagnostics.json", json.dumps({
             "version": VERSION, "platform": platform.platform(),
-            "settings": settings, "snapshot": snapshot,
+            "settings": _sanitize_settings(settings), "snapshot": snapshot,
         }, ensure_ascii=False, indent=2))
         # Hold the logging lock while copying each handler's files to avoid a
         # rotation changing filenames partway through the snapshot.

@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 
 from .config import Settings, project_root, static_root
 from .database import Database
+from .plc_sync import PlcSyncService
 from .scheduler import Scheduler
 from .diagnostics import VERSION, configure_logging, diagnostic_archive
 from .protocol import normalize_mac
@@ -57,6 +58,26 @@ class SettingsUpdate(BaseModel):
     focus_lease_seconds: int | None = Field(None, ge=10, le=300)
     persist_interval_seconds: int | None = Field(None, ge=1, le=60)
     web_refresh_hz: int | None = Field(None, ge=1, le=10)
+    plc_enabled: bool | None = None
+    plc_conn_str: str | None = Field(None, max_length=1000)
+    plc_id_tag: str | None = Field(None, max_length=200)
+    plc_state_tag: str | None = Field(None, max_length=200)
+    ble_auto_reset_enabled: bool | None = None
+    ble_reset_failure_threshold: int | None = Field(None, ge=2, le=20)
+    ble_reset_cooldown_seconds: int | None = Field(None, ge=60, le=3600)
+
+
+class PartMappingItem(BaseModel):
+    press_id: str = Field(..., min_length=1, max_length=100)
+    part_number: str = Field(..., min_length=1, max_length=120)
+    mold_name: str = Field("", max_length=200)
+
+
+class PartMappingPayload(BaseModel):
+    items: list[PartMappingItem] | None = None
+    press_id: str | None = Field(None, min_length=1, max_length=100)
+    part_number: str | None = Field(None, min_length=1, max_length=120)
+    mold_name: str = Field("", max_length=200)
 
 
 class SocketHub:
@@ -85,7 +106,8 @@ configure_logging()
 settings = Settings.load()
 database = Database()
 hub = SocketHub()
-scheduler = Scheduler(database, settings, hub.publish)
+plc_sync = PlcSyncService(database, settings)
+scheduler = Scheduler(database, settings, hub.publish, plc_sync=plc_sync)
 
 
 @asynccontextmanager
@@ -130,6 +152,35 @@ async def reconnect_gateway():
     return {"ok": True, "gateway": scheduler.snapshot()["gateway"]}
 
 
+@app.post("/api/gateway/reset-bluetooth")
+async def reset_bluetooth_gateway():
+    logging.getLogger(__name__).info("User requested Windows Bluetooth adapter soft reset")
+    result = await scheduler.reset_bluetooth_adapter(reason="用户手动触发电脑蓝牙适配器软重启", automatic=False)
+    return {"ok": True, "reset": result, "gateway": scheduler.snapshot()["gateway"]}
+
+
+@app.get("/api/part-mappings")
+def list_part_mappings():
+    return {"items": database.list_part_mappings()}
+
+
+@app.post("/api/part-mappings")
+async def upsert_part_mappings(payload: PartMappingPayload):
+    if payload.items is not None:
+        raw_items = [item.model_dump() for item in payload.items]
+    elif payload.press_id and payload.part_number:
+        raw_items = [{"press_id": payload.press_id, "part_number": payload.part_number, "mold_name": payload.mold_name}]
+    else:
+        raise HTTPException(400, "请提供 items 列表或单个 press_id / part_number 映射")
+    try:
+        items = database.upsert_part_mappings(raw_items)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if scheduler.plc_sync.refresh_mapping():
+        await hub.publish({"type": "snapshot", "snapshot": scheduler.snapshot()})
+    return {"ok": True, "items": items}
+
+
 @app.get("/api/serial/ports")
 def serial_ports():
     return {"ports": available_ports()}
@@ -148,6 +199,7 @@ def dashboard():
                 runtime["latest"] = stored
         devices.append({**device, "runtime": runtime})
     return {"settings": settings.public_dict(), "gateway": snapshot["gateway"],
+            "production": snapshot["production"],
             "focus_mac": snapshot["focus_mac"], "queue_order": snapshot["queue_order"],
             "devices": devices}
 
@@ -362,6 +414,10 @@ async def update_settings(payload: SettingsUpdate):
         key in values and values[key] != getattr(settings, key)
         for key in ("gateway_driver", "serial_port", "baudrate", "connect_timeout_seconds", "sensor_frame_bytes", "serial_connection_profile")
     )
+    plc_changed = any(
+        key in values and values[key] != getattr(settings, key)
+        for key in ("plc_enabled", "plc_conn_str", "plc_id_tag", "plc_state_tag")
+    )
     try:
         settings.update(values)
         settings.save()
@@ -369,7 +425,10 @@ async def update_settings(payload: SettingsUpdate):
         raise HTTPException(400, str(exc)) from exc
     if requires_gateway_restart:
         await scheduler.restart_gateway()
-    logging.getLogger(__name__).info("Settings updated: %s", values)
+    if plc_changed:
+        await scheduler.plc_sync.poll_now()
+    safe_log = {key: ("***" if key == "plc_conn_str" and val else val) for key, val in values.items()}
+    logging.getLogger(__name__).info("Settings updated: %s", safe_log)
     return settings.public_dict()
 
 

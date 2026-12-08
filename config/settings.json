@@ -13,5 +13,12 @@
   "host": "0.0.0.0",
   "port": 8000,
   "sensor_frame_bytes": 32,
-  "serial_connection_profile": -1
+  "serial_connection_profile": -1,
+  "plc_enabled": false,
+  "plc_conn_str": "",
+  "plc_id_tag": "",
+  "plc_state_tag": "",
+  "ble_auto_reset_enabled": true,
+  "ble_reset_failure_threshold": 5,
+  "ble_reset_cooldown_seconds": 600
 }

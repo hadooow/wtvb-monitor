@@ -60,7 +60,7 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px s
 
 .status-overview {
   display: grid;
-  grid-template-columns: minmax(230px, 1.4fr) repeat(5, minmax(100px, .65fr));
+  grid-template-columns: minmax(210px, 1.2fr) repeat(5, minmax(92px, .58fr)) minmax(185px, 1.15fr);
   align-items: stretch;
   gap: 1px;
   overflow: hidden;
@@ -71,10 +71,12 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px s
 }
 .overview-heading, .status-stat { background: var(--panel); padding: 20px 22px; }
 .overview-heading { display: flex; flex-direction: column; justify-content: center; }
-.status-stat { display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 5px; }
+.status-stat { display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 5px; text-align: center; }
 .status-stat strong { font-size: 28px; font-variant-numeric: tabular-nums; }
 .status-stat span { color: var(--muted); font-size: 12px; }
 .status-stat.accent strong { color: var(--cyan); font-size: 34px; }
+#currentPartNumber { font-size: clamp(20px, 2vw, 30px); word-break: break-word; line-height: 1.2; }
+.settings-divider { width: 100%; border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
 
 .devices-section { margin: 28px 0 60px; }
 .section-title { display: flex; align-items: center; justify-content: space-between; gap: 18px; }
@@ -194,7 +196,7 @@ select:focus, input:focus { border-color: var(--cyan); box-shadow: 0 0 0 3px rgb
 .history-pagination button:disabled { opacity: .4; cursor: default; transform: none; }
 
 @media (max-width: 1050px) {
-  .status-overview { grid-template-columns: repeat(5, 1fr); }
+  .status-overview { grid-template-columns: repeat(3, 1fr); }
   .overview-heading { grid-column: 1 / -1; }
   .monitor-charts { grid-template-columns: 1fr; }
   .detail-values { grid-template-columns: repeat(3, 1fr); }

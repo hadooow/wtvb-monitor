@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import time
 from collections import deque
@@ -11,9 +12,57 @@ from typing import Any, Awaitable, Callable
 from .config import Settings
 from .database import Database
 from .gateway import GatewayEvent, SerialGateway, SimulatorGateway
+from .plc_sync import PlcSyncService
 from .protocol import SensorSample, WtvbStreamDecoder, evaluate_alarm, normalize_mac
 
 logger = logging.getLogger(__name__)
+
+
+PEAK_ABS_FIELDS = (
+    "velocity_x", "velocity_y", "velocity_z",
+    "displacement_x", "displacement_y", "displacement_z",
+    "frequency_x", "frequency_y", "frequency_z",
+)
+SIGNED_PEAK_FIELDS = (
+    "vibration_angle_x", "vibration_angle_y", "vibration_angle_z",
+    "acceleration_x", "acceleration_y", "acceleration_z",
+    "angular_velocity_x", "angular_velocity_y", "angular_velocity_z",
+)
+
+
+def aggregate_samples(window: list[SensorSample]) -> SensorSample:
+    """Aggregate a window of high-rate samples into one persisted record.
+
+    - temperature: arithmetic mean of non-null values
+    - velocity/displacement/frequency X/Y/Z: maximum absolute value (preserves stamping peaks)
+    - other directional axes: largest-magnitude value
+    - battery: latest non-null value
+    """
+    if len(window) == 1:
+        sample = window[0]
+        values = sample.as_dict()
+        for field_name in PEAK_ABS_FIELDS:
+            if values[field_name] is not None:
+                values[field_name] = abs(float(values[field_name]))
+        return SensorSample(**values)
+
+    latest = window[-1]
+    temps = [float(item.temperature) for item in window if item.temperature is not None]
+    aggregated: dict[str, Any] = {
+        "mac": latest.mac,
+        "timestamp": latest.timestamp,
+        "source": latest.source,
+        "temperature": round(sum(temps) / len(temps), 2) if temps else None,
+    }
+    for field_name in PEAK_ABS_FIELDS:
+        vals = [abs(float(getattr(item, field_name))) for item in window if getattr(item, field_name) is not None]
+        aggregated[field_name] = max(vals) if vals else None
+    for field_name in SIGNED_PEAK_FIELDS:
+        vals = [float(getattr(item, field_name)) for item in window if getattr(item, field_name) is not None]
+        aggregated[field_name] = max(vals, key=abs) if vals else None
+    batteries = [float(item.battery) for item in window if item.battery is not None]
+    aggregated["battery"] = batteries[-1] if batteries else None
+    return SensorSample(**aggregated)
 
 
 @dataclass(slots=True)
@@ -68,10 +117,14 @@ class Scheduler:
         database: Database,
         settings: Settings,
         publish: Callable[[dict[str, Any]], Awaitable[None]],
+        plc_sync: PlcSyncService | None = None,
+        radio_resetter: Callable[[], Awaitable[tuple[bool, str]]] | None = None,
     ) -> None:
         self.database = database
         self.settings = settings
         self.publish = publish
+        self.plc_sync = plc_sync or PlcSyncService(database, settings)
+        self._radio_resetter = radio_resetter
         self.decoder = WtvbStreamDecoder(settings.sensor_frame_bytes)
         self._observed_connection_sequence = 0
         self._connection_recovery_until = 0.0
@@ -80,6 +133,7 @@ class Scheduler:
         self.focus_until = 0.0
         self._last_persist: dict[str, float] = {}
         self._last_publish: dict[str, float] = {}
+        self._sample_windows: dict[str, list[SensorSample]] = {}
         self._device_configs: dict[str, dict[str, Any]] = {}
         self._task: asyncio.Task | None = None
         self._running = False
@@ -96,6 +150,12 @@ class Scheduler:
         self._gateway_retry_at = 0.0
         self._gateway_retry_attempts = 0
         self._gateway_restarts = 0
+        self._ble_radio_resets = 0
+        self._last_ble_reset_at = float("-inf")
+        self._last_ble_reset_reason: str | None = None
+        self._last_ble_reset_result: str | None = None
+        self._last_ble_reset_error: str | None = None
+        self._ble_resetting = False
 
     def _eligible_devices(self) -> list[dict[str, Any]]:
         include_simulated = self.settings.gateway_driver == "simulator"
@@ -114,6 +174,9 @@ class Scheduler:
             )
         return SimulatorGateway(lambda: [device["mac"] for device in self._eligible_devices()])
 
+    async def _publish_snapshot(self) -> None:
+        await self.publish({"type": "snapshot", "snapshot": self.snapshot()})
+
     async def start(self) -> None:
         if self._running:
             return
@@ -124,6 +187,7 @@ class Scheduler:
         except Exception as exc:
             self.gateway_error = str(exc)
             logger.exception("Gateway startup failed")
+        await self.plc_sync.start(on_change=self._publish_snapshot)
         self._task = asyncio.create_task(self._loop(), name="sensor-scheduler")
 
     async def stop(self) -> None:
@@ -134,6 +198,7 @@ class Scheduler:
                 await self._task
             except asyncio.CancelledError:
                 pass
+        await self.plc_sync.stop()
         self.gateway.stop()
         if hasattr(self.gateway, "aclose"):
             await self.gateway.aclose()
@@ -153,6 +218,7 @@ class Scheduler:
         self._serial_draining = False
         self._serial_refresh_at = 0.0
         self._serial_focus_pending = bool(self.focus_mac)
+        self._sample_windows.clear()
         if not automatic:
             self._serial_safe_limit = 7
             self._serial_recovery_reason = None
@@ -209,6 +275,110 @@ class Scheduler:
         )
         return True
 
+    async def reset_bluetooth_adapter(
+        self, *, reason: str = "手动重置电脑蓝牙适配器", automatic: bool = False
+    ) -> dict[str, Any]:
+        """Release all BLE sessions, soft-cycle Windows Bluetooth radio, and restart gateway."""
+        if self._ble_resetting:
+            return {
+                "succeeded": False,
+                "detail": "蓝牙适配器正在重置中，请稍候",
+                "reason": self._last_ble_reset_reason,
+                "resets": self._ble_radio_resets,
+            }
+        self._ble_resetting = True
+        self._ble_radio_resets += 1
+        self._last_ble_reset_at = time.monotonic()
+        self._last_ble_reset_reason = reason
+        logger.warning("Starting BLE adapter recovery (automatic=%s): %s", automatic, reason)
+        try:
+            previous = self.gateway
+            previous.stop()
+            if hasattr(previous, "aclose"):
+                await previous.aclose()
+            gc.collect()
+            if self._radio_resetter is not None:
+                ok, detail = await self._radio_resetter()
+            else:
+                from .ble_gateway import reset_windows_bluetooth_radio
+                ok, detail = await reset_windows_bluetooth_radio()
+            self._last_ble_reset_result = detail
+            self._last_ble_reset_error = None if ok else detail
+            logger.info("BLE adapter recovery result ok=%s detail=%s", ok, detail)
+            self.decoder = WtvbStreamDecoder(self.settings.sensor_frame_bytes)
+            self._observed_connection_sequence = 0
+            self._connection_recovery_until = 0.0
+            self._connect_ready_at = 0.0
+            self._sample_windows.clear()
+            now = time.monotonic()
+            for state in self.states.values():
+                state.status = "paused" if state.manual_paused else "queued"
+                state.connected_at = None
+                state.handle = None
+                state.retry_at = now
+                state.failures = 0
+                state.error = None
+                state.last_seen = None
+                state.last_discovered = None
+                state.last_sample_at = None
+                state.rssi = None
+                state.latest = None
+                state.last_valid_sample = None
+                state.recovery_reason = None
+                state.data_stable_since = None
+                state.early_notifications.clear()
+                state.mtu = None
+                state.service_count = None
+                state.alarm = {"level": "normal", "reasons": []}
+            self.gateway = self._make_gateway()
+            self.gateway_error = None
+            try:
+                self.gateway.start()
+            except Exception as exc:
+                self.gateway_error = str(exc)
+                logger.exception("BLE gateway restart after radio reset failed")
+            await self.publish({"type": "snapshot", "snapshot": self.snapshot()})
+            return {
+                "succeeded": ok,
+                "detail": detail,
+                "reason": reason,
+                "resets": self._ble_radio_resets,
+            }
+        finally:
+            self._ble_resetting = False
+
+    async def _maybe_auto_reset_bluetooth(self) -> bool:
+        """Self-heal wedged Windows BLE stack without requiring a full PC reboot."""
+        if (
+            self.settings.gateway_driver != "ble"
+            or not self.settings.ble_auto_reset_enabled
+            or self._ble_resetting
+            or getattr(self.gateway, "busy", False)
+        ):
+            return False
+        if any(state.status in {"connecting", "disconnecting"} for state in self.states.values()):
+            return False
+        now = time.monotonic()
+        if now - self._last_ble_reset_at < self.settings.ble_reset_cooldown_seconds:
+            return False
+        threshold = int(self.settings.ble_reset_failure_threshold)
+        unreachable = getattr(self.gateway, "consecutive_unreachable", {}) or {}
+        for mac, count in unreachable.items():
+            state = self.states.get(mac)
+            if state is not None and not state.manual_paused and count >= threshold:
+                reason = (
+                    f"传感器 {mac} 在线广播但连续 {count} 次 GATT 不可达"
+                    "（疑似 Windows 蓝牙协议栈卡死），已自动软重启电脑蓝牙适配器"
+                )
+                await self.reset_bluetooth_adapter(reason=reason, automatic=True)
+                return True
+        scan_errors = int(getattr(self.gateway, "consecutive_scan_errors", 0) or 0)
+        if scan_errors >= 3 and not self._connected_states():
+            reason = f"Windows 蓝牙扫描连续失败 {scan_errors} 次，已自动软重启电脑蓝牙适配器"
+            await self.reset_bluetooth_adapter(reason=reason, automatic=True)
+            return True
+        return False
+
     async def _loop(self) -> None:
         while self._running:
             try:
@@ -216,6 +386,9 @@ class Scheduler:
                 for event in self.gateway.poll():
                     await self._handle_event(event)
                 if await self._recover_serial_port():
+                    await asyncio.sleep(0.1)
+                    continue
+                if await self._maybe_auto_reset_bluetooth():
                     await asyncio.sleep(0.1)
                     continue
                 await self._adopt_registered_links()
@@ -287,6 +460,8 @@ class Scheduler:
                     return
                 state.early_notifications.clear()
                 self.decoder.forget(event.mac)
+                if hasattr(self, "_sample_windows"):
+                    self._sample_windows.pop(event.mac, None)
                 # A failed peer must be observed again before another attempt.
                 self._serial_candidates.discard(event.mac)
                 self._serial_batch = [mac for mac in self._serial_batch if mac != event.mac]
@@ -358,6 +533,8 @@ class Scheduler:
             if silent_link and self.settings.gateway_driver in {"serial", "ble"}:
                 self._prepare_no_data_retry(state, now)
             self.decoder.forget(event.mac)
+            if hasattr(self, "_sample_windows"):
+                self._sample_windows.pop(event.mac, None)
             state.early_notifications.clear()
             state.last_sample_at = None
             state.error = state.recovery_reason or (None if state.manual_paused else event.message)
@@ -403,9 +580,12 @@ class Scheduler:
         state.last_valid_sample = state.latest
         thresholds = self._device_configs.get(sample.mac, {}).get("thresholds", {})
         state.alarm = evaluate_alarm(sample, thresholds)
+        self._sample_windows.setdefault(sample.mac, []).append(sample)
         persist_interval = self.settings.persist_interval_seconds
         if now - self._last_persist.get(sample.mac, 0) >= persist_interval:
-            self.database.save_sample(sample)
+            window = self._sample_windows.pop(sample.mac, []) or [sample]
+            aggregated = aggregate_samples(window)
+            self.database.save_sample(aggregated, run_id=self.plc_sync.current_run_id)
             self._last_persist[sample.mac] = now
         publish_interval = 1.0 / max(self.settings.web_refresh_hz, 1)
         if now - self._last_publish.get(sample.mac, 0) >= publish_interval:
@@ -670,6 +850,8 @@ class Scheduler:
         state.error = None
         state.early_notifications.clear()
         self.decoder.forget(state.mac)
+        if hasattr(self, "_sample_windows"):
+            self._sample_windows.pop(state.mac, None)
         state.last_sample_at = None
         state.latest = None
         state.data_stable_since = None
@@ -736,6 +918,8 @@ class Scheduler:
         state.error = None
         state.early_notifications.clear()
         self.decoder.forget(state.mac)
+        if hasattr(self, "_sample_windows"):
+            self._sample_windows.pop(state.mac, None)
         state.last_sample_at = None
         state.latest = None
         state.data_stable_since = None
@@ -793,6 +977,7 @@ class Scheduler:
         self._device_configs.pop(mac, None)
         self._last_persist.pop(mac, None)
         self._last_publish.pop(mac, None)
+        self._sample_windows.pop(mac, None)
         self.decoder.forget(mac)
         if self.focus_mac == mac:
             self.clear_focus()
@@ -849,7 +1034,13 @@ class Scheduler:
                     round(max(0, self._gateway_retry_at - time.monotonic()), 1)
                     if getattr(self.gateway, "io_failed", False) else None
                 ),
+                "ble_radio_resets": self._ble_radio_resets,
+                "ble_radio_reset_reason": self._last_ble_reset_reason,
+                "ble_radio_reset_result": self._last_ble_reset_result,
+                "ble_radio_reset_error": self._last_ble_reset_error,
+                "ble_resetting": self._ble_resetting,
             },
+            "production": self.plc_sync.status_dict(),
             "focus_mac": self.focus_mac,
             "devices": {mac: self.status_dict(mac) for mac in self.states},
             "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),

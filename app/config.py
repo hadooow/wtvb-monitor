@@ -37,6 +37,13 @@ class Settings:
     serial_connection_profile: int = -1
     host: str = "0.0.0.0"
     port: int = 8000
+    plc_enabled: bool = False
+    plc_conn_str: str = ""
+    plc_id_tag: str = ""
+    plc_state_tag: str = ""
+    ble_auto_reset_enabled: bool = True
+    ble_reset_failure_threshold: int = 5
+    ble_reset_cooldown_seconds: int = 600
 
     @classmethod
     def load(cls, path: Path | None = None) -> "Settings":
@@ -75,6 +82,15 @@ class Settings:
             raise ValueError("persist_interval_seconds must be between 1 and 60")
         if not 1 <= int(self.web_refresh_hz) <= 10:
             raise ValueError("web_refresh_hz must be between 1 and 10")
+        self.plc_enabled = bool(self.plc_enabled)
+        self.plc_conn_str = str(self.plc_conn_str or "")
+        self.plc_id_tag = str(self.plc_id_tag or "")
+        self.plc_state_tag = str(self.plc_state_tag or "")
+        self.ble_auto_reset_enabled = bool(self.ble_auto_reset_enabled)
+        if not 2 <= int(self.ble_reset_failure_threshold) <= 20:
+            raise ValueError("ble_reset_failure_threshold must be between 2 and 20")
+        if not 60 <= int(self.ble_reset_cooldown_seconds) <= 3600:
+            raise ValueError("ble_reset_cooldown_seconds must be between 60 and 3600")
 
     def save(self, path: Path | None = None) -> None:
         self.validate()

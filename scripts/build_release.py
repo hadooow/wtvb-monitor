@@ -49,6 +49,7 @@ def smoke_test(bundle: Path) -> None:
                         assert defaults['FE6DF407B3E4']['name'] == 'WTVB01-BT50'
                         assert defaults['E8C5C0B8917E']['name'] == 'CBF0-W31'
                         assert 'F8C5C0B8917E' not in defaults
+                        assert 'production' in dashboard and dashboard['production']['enabled'] is False
                         for path in ('/', '/static/app.js', '/api/diagnostics/download'):
                             with urllib.request.urlopen(f'http://127.0.0.1:{port}{path}', timeout=5) as response:
                                 data = response.read()
@@ -85,6 +86,7 @@ def main() -> None:
         '--name', 'WTVB-Monitor', '--add-data', f'{ROOT / "app" / "static"};app/static',
         '--collect-submodules', 'uvicorn', '--collect-submodules', 'websockets',
         '--collect-all', 'bleak', '--collect-submodules', 'winrt',
+        '--hidden-import', 'pyodbc',
         '--distpath', 'release', '--workpath', 'work/build', '--specpath', 'work/spec',
         'launcher.py',
     ], check=True)
