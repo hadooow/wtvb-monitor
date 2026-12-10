@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .config import project_root
 from .protocol import SensorSample, display_mac, normalize_mac
+
+logger = logging.getLogger(__name__)
 
 
 SAMPLE_COLUMNS = [
@@ -22,8 +27,14 @@ SAMPLE_COLUMNS = [
 
 
 class Database:
-    def __init__(self, path: Path | None = None) -> None:
-        self.path = path or project_root() / "data" / "monitor.db"
+    def __init__(self, path: Path | None = None, mappings_path: Path | None = None) -> None:
+        if path is None:
+            root = project_root()
+            self.path = root / "data" / "monitor.db"
+            self.mappings_path = mappings_path or root / "config" / "part_mappings.json"
+        else:
+            self.path = path
+            self.mappings_path = mappings_path or path.parent / "part_mappings.json"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._device_id_cache: dict[str, int] = {}
@@ -33,11 +44,38 @@ class Database:
         connection = sqlite3.connect(self.path, timeout=15, check_same_thread=False)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA synchronous=FULL")
         connection.execute("PRAGMA foreign_keys=ON")
         return connection
 
+    @contextmanager
+    def _session(self, *, checkpoint: bool = False) -> Iterator[sqlite3.Connection]:
+        """Open a SQLite connection, commit/rollback transaction, and always close it."""
+        connection = self.connect()
+        try:
+            with connection:
+                yield connection
+            if checkpoint:
+                try:
+                    connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.DatabaseError:
+                    logger.debug("WAL checkpoint skipped while database busy", exc_info=True)
+        finally:
+            connection.close()
+
+    def checkpoint(self) -> None:
+        """Flush WAL frames into the main SQLite database file."""
+        with self._lock:
+            connection = self.connect()
+            try:
+                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.DatabaseError:
+                logger.warning("SQLite WAL checkpoint failed for %s", self.path, exc_info=True)
+            finally:
+                connection.close()
+
     def _initialize(self) -> None:
-        with self._lock, self.connect() as connection:
+        with self._lock, self._session(checkpoint=True) as connection:
             connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS devices (
@@ -150,30 +188,101 @@ class Database:
                 connection.execute("CREATE INDEX IF NOT EXISTS idx_samples_run_id ON samples(run_id)")
                 connection.execute("INSERT INTO migrations(name) VALUES(?)", (migration,))
 
+        self._sync_mappings_backup()
+        logger.info(
+            "Database initialized path=%s mappings=%d backup=%s",
+            self.path,
+            len(self.list_part_mappings()),
+            self.mappings_path,
+        )
+
+    @staticmethod
+    def _mapping_sort_key(item: dict[str, Any]) -> tuple[int, int, str]:
+        press_id = str(item.get("press_id", ""))
+        if press_id.isdigit():
+            return (0, int(press_id), press_id)
+        return (1, 0, press_id)
+
+    def _load_mappings_backup(self) -> list[dict[str, str]] | None:
+        if not self.mappings_path.is_file():
+            return None
+        try:
+            raw = json.loads(self.mappings_path.read_text(encoding="utf-8"))
+        except Exception:
+            logger.warning("Failed to read part_mappings backup %s", self.mappings_path, exc_info=True)
+            return None
+        if not isinstance(raw, list):
+            return None
+        items: list[dict[str, str]] = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            press_id = str(entry.get("press_id", "")).strip()
+            part_number = str(entry.get("part_number", "")).strip()
+            mold_name = str(entry.get("mold_name", "") or "").strip()
+            if press_id and part_number:
+                items.append({"press_id": press_id, "part_number": part_number, "mold_name": mold_name})
+        return items
+
+    def _save_mappings_backup(self, items: list[dict[str, Any]]) -> None:
+        self.mappings_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(items, ensure_ascii=False, indent=2)
+        tmp_path = self.mappings_path.with_suffix(".json.tmp")
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, self.mappings_path)
+
+    def _sync_mappings_backup(self) -> None:
+        with self._lock:
+            db_items = self.list_part_mappings()
+            file_items = self._load_mappings_backup()
+            if file_items:
+                existing_ids = {item["press_id"] for item in db_items}
+                missing = [item for item in file_items if item["press_id"] not in existing_ids]
+                if missing:
+                    with self._session(checkpoint=True) as connection:
+                        connection.executemany(
+                            "INSERT OR IGNORE INTO part_mapping(press_id, part_number, mold_name) VALUES(?,?,?)",
+                            [(i["press_id"], i["part_number"], i["mold_name"]) for i in missing],
+                        )
+                    logger.info(
+                        "Restored %d part mappings from %s into %s",
+                        len(missing),
+                        self.mappings_path,
+                        self.path,
+                    )
+            elif file_items is None and db_items:
+                try:
+                    self._save_mappings_backup(db_items)
+                except OSError:
+                    logger.warning("Failed to export initial part mappings backup to %s", self.mappings_path, exc_info=True)
+
     def list_devices(self, include_simulated: bool = True) -> list[dict[str, Any]]:
         query = "SELECT * FROM devices"
         params: tuple[Any, ...] = ()
         if not include_simulated:
             query += " WHERE simulated=0"
         query += " ORDER BY id"
-        with self._lock, self.connect() as connection:
+        with self._lock, self._session() as connection:
             rows = connection.execute(query, params).fetchall()
         return [self._device_dict(row) for row in rows]
 
     def get_device(self, device_id: int) -> dict[str, Any] | None:
-        with self._lock, self.connect() as connection:
+        with self._lock, self._session() as connection:
             row = connection.execute("SELECT * FROM devices WHERE id=?", (device_id,)).fetchone()
         return self._device_dict(row) if row else None
 
     def get_device_by_mac(self, mac: str) -> dict[str, Any] | None:
-        with self._lock, self.connect() as connection:
+        with self._lock, self._session() as connection:
             row = connection.execute("SELECT * FROM devices WHERE mac=?", (normalize_mac(mac),)).fetchone()
         return self._device_dict(row) if row else None
 
     def add_device(self, values: dict[str, Any]) -> dict[str, Any]:
         mac = normalize_mac(values["mac"])
         now = datetime.now(timezone.utc).isoformat()
-        with self._lock, self.connect() as connection:
+        with self._lock, self._session(checkpoint=True) as connection:
             cursor = connection.execute(
                 "INSERT INTO devices(mac,name,location,enabled,simulated,thresholds,created_at) VALUES(?,?,?,?,?,?,?)",
                 (
@@ -209,7 +318,7 @@ class Database:
             parameters.append(value)
         if assignments:
             parameters.append(device_id)
-            with self._lock, self.connect() as connection:
+            with self._lock, self._session(checkpoint=True) as connection:
                 connection.execute(f"UPDATE devices SET {','.join(assignments)} WHERE id=?", parameters)
                 if mac_changed:
                     self._device_id_cache.clear()
@@ -217,7 +326,7 @@ class Database:
 
     def delete_device(self, device_id: int) -> bool:
         """Delete a registered device and its measurements as one transaction."""
-        with self._lock, self.connect() as connection:
+        with self._lock, self._session(checkpoint=True) as connection:
             exists = connection.execute("SELECT 1 FROM devices WHERE id=?", (device_id,)).fetchone()
             if not exists:
                 return False
@@ -230,7 +339,7 @@ class Database:
         key = str(press_id or "").strip()
         if not key:
             return None
-        with self._lock, self.connect() as connection:
+        with self._lock, self._session() as connection:
             row = connection.execute(
                 "SELECT part_number FROM part_mapping WHERE press_id=?",
                 (key,),
@@ -242,7 +351,7 @@ class Database:
         clean_id = str(press_id or "").strip()
         clean_part = str(part_number or "").strip() or "—"
         clean_state = str(press_state or "").strip()
-        with self._lock, self.connect() as connection:
+        with self._lock, self._session() as connection:
             connection.execute(
                 "UPDATE production_runs SET end_time=? WHERE end_time IS NULL",
                 (now,),
@@ -262,39 +371,51 @@ class Database:
             if not press_id or not part_number:
                 raise ValueError("press_id and part_number are required")
             rows.append((press_id, part_number, mold_name))
-        with self._lock, self.connect() as connection:
-            connection.executemany(
-                """
-                INSERT INTO part_mapping(press_id, part_number, mold_name)
-                VALUES(?,?,?)
-                ON CONFLICT(press_id) DO UPDATE SET
-                    part_number=excluded.part_number,
-                    mold_name=excluded.mold_name
-                """,
-                rows,
-            )
-        return self.list_part_mappings()
+        with self._lock:
+            with self._session(checkpoint=True) as connection:
+                connection.executemany(
+                    """
+                    INSERT INTO part_mapping(press_id, part_number, mold_name)
+                    VALUES(?,?,?)
+                    ON CONFLICT(press_id) DO UPDATE SET
+                        part_number=excluded.part_number,
+                        mold_name=excluded.mold_name
+                    """,
+                    rows,
+                )
+            saved = self.list_part_mappings()
+            self._save_mappings_backup(saved)
+            logger.info("Persisted %d part mappings to %s and %s", len(saved), self.path, self.mappings_path)
+            return saved
 
     def list_part_mappings(self) -> list[dict[str, Any]]:
-        with self._lock, self.connect() as connection:
+        with self._lock, self._session() as connection:
             rows = connection.execute(
                 "SELECT press_id, part_number, mold_name FROM part_mapping ORDER BY press_id"
             ).fetchall()
-        return [dict(row) for row in rows]
+        items = [dict(row) for row in rows]
+        items.sort(key=self._mapping_sort_key)
+        return items
 
     def delete_part_mapping(self, press_id: str) -> bool:
         key = str(press_id or "").strip()
         if not key:
             return False
-        with self._lock, self.connect() as connection:
-            cursor = connection.execute(
-                "DELETE FROM part_mapping WHERE press_id=?",
-                (key,),
-            )
-            return cursor.rowcount > 0
+        with self._lock:
+            with self._session(checkpoint=True) as connection:
+                cursor = connection.execute(
+                    "DELETE FROM part_mapping WHERE press_id=?",
+                    (key,),
+                )
+                deleted = cursor.rowcount > 0
+            if deleted:
+                remaining = self.list_part_mappings()
+                self._save_mappings_backup(remaining)
+                logger.info("Deleted part mapping press_id=%s; %d remaining", key, len(remaining))
+            return deleted
 
     def list_production_runs(self, limit: int = 100) -> list[dict[str, Any]]:
-        with self._lock, self.connect() as connection:
+        with self._lock, self._session() as connection:
             rows = connection.execute(
                 "SELECT * FROM production_runs ORDER BY id DESC LIMIT ?",
                 (min(max(int(limit), 1), 1000),),
@@ -321,14 +442,14 @@ class Database:
                 run_id,
             ]
             placeholders = ",".join("?" for _ in columns)
-            with self.connect() as connection:
+            with self._session() as connection:
                 connection.execute(
                     f"INSERT INTO samples({','.join(columns)}) VALUES({placeholders})",
                     row,
                 )
 
     def latest_samples(self) -> dict[str, dict[str, Any]]:
-        with self._lock, self.connect() as connection:
+        with self._lock, self._session() as connection:
             rows = connection.execute(
                 """
                 SELECT d.mac, s.* FROM devices d
@@ -338,7 +459,7 @@ class Database:
         return {row["mac"]: {key: row[key] for key in row.keys() if key != "mac"} for row in rows}
 
     def history(self, device_id: int, limit: int = 720) -> list[dict[str, Any]]:
-        with self._lock, self.connect() as connection:
+        with self._lock, self._session() as connection:
             rows = connection.execute(
                 "SELECT * FROM samples WHERE device_id=? ORDER BY timestamp DESC LIMIT ?",
                 (device_id, min(max(limit, 1), 5000)),
@@ -347,7 +468,7 @@ class Database:
 
     def history_since(self, device_id: int, minutes: int, limit: int = 20000) -> list[dict[str, Any]]:
         cutoff = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
-        with self._lock, self.connect() as connection:
+        with self._lock, self._session() as connection:
             rows = connection.execute(
                 "SELECT * FROM samples WHERE device_id=? AND timestamp>=? ORDER BY timestamp DESC LIMIT ?",
                 (device_id, cutoff, limit),
@@ -359,7 +480,7 @@ class Database:
     ) -> list[dict[str, Any]]:
         """Return chronologically ordered history, evenly sampled for charts."""
         max_points = min(max(int(max_points), 1), 5000) if max_points is not None else None
-        with self._lock, self.connect() as connection:
+        with self._lock, self._session() as connection:
             if max_points is None:
                 rows = connection.execute(
                     "SELECT * FROM samples WHERE device_id=? AND timestamp>=? AND timestamp<=? "
@@ -395,7 +516,7 @@ class Database:
         page = max(int(page), 1)
         page_size = min(max(int(page_size), 1), 5000)
         offset = (page - 1) * page_size
-        with self._lock, self.connect() as connection:
+        with self._lock, self._session() as connection:
             total = connection.execute(
                 "SELECT COUNT(*) FROM samples WHERE device_id=? AND timestamp>=? AND timestamp<=?",
                 (device_id, start, end),

@@ -61,7 +61,7 @@ function errorText(value) {
 }
 
 async function api(path, options = {}) {
-  const response = await fetch(path, { headers: { "Content-Type": "application/json" }, ...options });
+  const response = await fetch(path, { cache: "no-store", headers: { "Content-Type": "application/json" }, ...options });
   if (!response.ok) {
     let message = "请求失败";
     try { message = (await response.json()).detail || message; } catch (_) { /* response was not JSON */ }
@@ -86,6 +86,7 @@ function render() {
   badge.classList.toggle("error", Boolean(gateway.error));
   const warning = $("#gatewayWarning");
   const warnings = [];
+  if (gateway.temp_dir_warning) warnings.push(gateway.temp_dir_warning);
   if (gateway.ble_scan_error) warnings.push(`电脑蓝牙扫描失败：${gateway.ble_scan_error}。请开启蓝牙并使用支持 BLE 的适配器`);
   if (gateway.ble_resetting) warnings.push("正在软重启 Windows 蓝牙适配器以恢复受干扰连接，请稍候");
   else if (gateway.ble_radio_reset_error) warnings.push(`蓝牙适配器软重启提示：${gateway.ble_radio_reset_error}`);
@@ -982,6 +983,7 @@ async function openPartMappings() {
   $("#partMappingsDialog").showModal();
   try {
     await loadPartMappings();
+    if (currentMappings.length) setMappingMessage(`已加载 ${currentMappings.length} 条持久化映射记录`);
   } catch (error) {
     setMappingMessage(`加载映射失败：${error.message}`, true);
   }

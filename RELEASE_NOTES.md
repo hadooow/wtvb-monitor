@@ -1,3 +1,12 @@
+## v0.7.2（2026-12-10）
+
+- 修复重启软件后“压机 ID 与零件号映射管理”记录丢失、需要重新导入 CSV 的问题：
+  - SQLite 连接改为每次使用完毕立即关闭，并将每次映射写入/删除及程序退出均执行 `PRAGMA wal_checkpoint(TRUNCATE)` 与 `PRAGMA synchronous=FULL`，确保映射变更立即落入 `data/monitor.db` 主文件而非滞留在 `-wal` 缓存中；
+  - 新增 `config/part_mappings.json` 原子双写持久化（临时文件 `fsync` + `os.replace`），与 `config/settings.json` 同目录保存；启动时自动核对并在数据库缺失映射时自动恢复，后续升级只需保留 `config` 目录即可无损继承全部零件号映射；
+  - 映射查询接口与前端请求新增 `no-store` 禁缓存策略，防止浏览器读取旧的空列表缓存；映射列表按压机 ID 数字自然排序，并检测是否误在临时目录（未解压 ZIP）运行程序以提前提醒。
+
+---
+
 ## v0.7.1（2026-12-08）
 
 - 默认 SQL Server 只读连接串调整为 Windows 集成登录模板 `DRIVER={ODBC Driver 17 for SQL Server};SERVER=192.168.3.12;DATABASE=press;Trusted_Connection=yes;`，在“采集设置”中作为可直接编辑的默认内容预填（点击输入框不会清空），方便现场直接微调服务器地址或驱动名称。

@@ -6,6 +6,8 @@ import io
 import logging
 import sqlite3
 import os
+import sys
+import tempfile
 import threading
 import webbrowser
 from contextlib import asynccontextmanager
@@ -15,7 +17,7 @@ from typing import Any, Literal
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -115,6 +117,20 @@ async def lifespan(_: FastAPI):
     await scheduler.start()
     yield
     await scheduler.stop()
+    database.checkpoint()
+
+
+def _temp_dir_warning() -> str | None:
+    if not getattr(sys, "frozen", False):
+        return None
+    try:
+        root = project_root().resolve()
+        temp_dir = Path(tempfile.gettempdir()).resolve()
+        if temp_dir in root.parents or root == temp_dir:
+            return f"检测到程序运行在临时目录（{root}），关闭后配置和零件号映射可能丢失；请先将压缩包完整解压到固定文件夹后再运行"
+    except OSError:
+        return None
+    return None
 
 
 app = FastAPI(title="工业无线温振监测系统", version=VERSION, lifespan=lifespan)
@@ -133,7 +149,14 @@ def health():
 
 @app.get("/api/diagnostics")
 def diagnostics():
-    return {"version": VERSION, "log_path": str(project_root() / "logs" / "monitor.log"), "snapshot": scheduler.snapshot()}
+    return {
+        "version": VERSION,
+        "log_path": str(project_root() / "logs" / "monitor.log"),
+        "database_path": str(database.path),
+        "mappings_backup_path": str(database.mappings_path),
+        "part_mappings_count": len(database.list_part_mappings()),
+        "snapshot": scheduler.snapshot(),
+    }
 
 
 @app.get("/api/diagnostics/download")
@@ -214,7 +237,10 @@ def _parse_part_mappings_csv(raw: bytes) -> tuple[list[dict[str, str]], int]:
 
 @app.get("/api/part-mappings")
 def list_part_mappings():
-    return {"items": database.list_part_mappings()}
+    return JSONResponse(
+        {"items": database.list_part_mappings()},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/api/part-mappings/export")
@@ -295,7 +321,11 @@ def dashboard():
             if stored and stored.get("source") == settings.gateway_driver:
                 runtime["latest"] = stored
         devices.append({**device, "runtime": runtime})
-    return {"settings": settings.public_dict(), "gateway": snapshot["gateway"],
+    gateway = dict(snapshot["gateway"])
+    temp_warning = _temp_dir_warning()
+    if temp_warning:
+        gateway["temp_dir_warning"] = temp_warning
+    return {"settings": settings.public_dict(), "gateway": gateway,
             "production": snapshot["production"],
             "focus_mac": snapshot["focus_mac"], "queue_order": snapshot["queue_order"],
             "devices": devices}

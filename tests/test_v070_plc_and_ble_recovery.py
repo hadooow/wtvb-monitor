@@ -444,3 +444,44 @@ def test_default_plc_conn_str_and_part_mapping_crud_csv_import_export(tmp_path, 
     assert plc.part_number == "ID:201"
     assert client.delete("/api/part-mappings/nonexistent").status_code == 404
 
+    # GET /api/part-mappings disables browser caching.
+    get_resp = client.get("/api/part-mappings")
+    assert get_resp.status_code == 200
+    assert get_resp.headers.get("cache-control") == "no-store"
+
+
+def test_part_mappings_persist_across_restart_and_recover_from_json_backup(tmp_path):
+    db_path = tmp_path / "data" / "monitor.db"
+    backup_path = tmp_path / "config" / "part_mappings.json"
+    db = Database(db_path, mappings_path=backup_path)
+    db.upsert_part_mappings([
+        {"press_id": "101", "part_number": "PN-101"},
+        {"press_id": "25", "part_number": "19D 821 105/106"},
+        {"press_id": "98", "part_number": "19D 827 106H"},
+    ])
+    assert backup_path.is_file()
+    # Natural numeric sorting by press_id.
+    assert [item["press_id"] for item in db.list_part_mappings()] == ["25", "98", "101"]
+
+    # Normal restart with a brand-new Database instance keeps all mappings.
+    restarted = Database(db_path, mappings_path=backup_path)
+    assert [item["press_id"] for item in restarted.list_part_mappings()] == ["25", "98", "101"]
+    assert restarted.resolve_part_number("25") == "19D 821 105/106"
+
+    # Even if monitor.db / WAL files are wiped or uncheckpointed, backup restores all mappings.
+    for suffix in ("", "-wal", "-shm"):
+        candidate = db_path.parent / f"{db_path.name}{suffix}"
+        if candidate.exists():
+            candidate.unlink()
+    recovered = Database(db_path, mappings_path=backup_path)
+    assert [item["press_id"] for item in recovered.list_part_mappings()] == ["25", "98", "101"]
+
+    # Deleting mappings updates backup so deleted items are never resurrected on restart.
+    assert recovered.delete_part_mapping("98") is True
+    after_delete = Database(db_path, mappings_path=backup_path)
+    assert [item["press_id"] for item in after_delete.list_part_mappings()] == ["25", "101"]
+    assert after_delete.delete_part_mapping("25") is True
+    assert after_delete.delete_part_mapping("101") is True
+    assert Database(db_path, mappings_path=backup_path).list_part_mappings() == []
+
+
